@@ -1,3 +1,4 @@
+import {sheetDate} from '../utils/interviewDate.js';
 import {createHash} from 'node:crypto';
 
 const columns = {
@@ -50,7 +51,7 @@ export function sheetEditRanges(headers, row, range, changes) {
   return Object.entries(changes).flatMap(([field,value]) => {
     const matches=headers.map((header,index)=>columns[field].includes(key(header))?index:-1).filter(index=>index>=0);
     if (!matches.length) fail(`The response sheet has no column for ${field}. Add the column before editing this field.`);
-    return matches.map(index => ({range:`${sheet}!${columnName(index)}${row}`,values:[[field==='rounds'?value[0]||'':value]]}));
+    return matches.map(index => ({range:`${sheet}!${columnName(index)}${row}`,values:[[field==='rounds'?value[0]||'':field==='interviewDate'?sheetDate(value):value]]}));
   });
 }
 

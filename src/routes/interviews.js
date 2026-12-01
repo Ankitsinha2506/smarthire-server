@@ -1,3 +1,4 @@
+import {parseInterviewDate, sheetDate} from '../utils/interviewDate.js';
 import {compareSchedule} from '../utils/schedule.js';
 import {syncSupportNotifications, processSupportNotifications} from '../services/supportNotifications.js';
 import {submitStaffBooking} from '../services/bookingRequests.js';
@@ -85,7 +86,7 @@ router.get('/export', allow('admin','staff'),permit('exportInterviews'), async (
     const items=[...databaseItems,...googleItems].sort((a,b)=>(b.interviewDate?.getTime?.()||0)-(a.interviewDate?.getTime?.()||0));
     const exportColumns={
       candidateName:['Candidate Name',i=>i.candidateName],candidateEmail:['Candidate Email',i=>i.candidateEmail],candidateMobile:['Candidate Mobile',i=>i.candidateMobile],
-      interviewDate:['Interview Date',i=>i.interviewDate?.toISOString?.().slice(0,10)||''],interviewTime:['Interview Time',i=>i.interviewTime],technology:['Technology',i=>i.technology],
+      interviewDate:['Interview Date',i=>sheetDate(i.interviewDate)],interviewTime:['Interview Time',i=>i.interviewTime],technology:['Technology',i=>i.technology],
       companyName:['Company Name',i=>i.companyName],hrName:['HR Name',i=>i.hrName],hrEmail:['HR Email',i=>i.hrEmail],hrMobile:['HR Mobile',i=>i.hrMobile],
       interviewRound:['Interview Round',i=>i.rounds?.[0]||''],status:['Status',i=>i.status],selectedCompany:['Selected Company',i=>i.selectedCompanyName||''],remarks:['Remarks',i=>i.remarks||''],submittedBy:['Submitted By',i=>i.source==='google-sheet'?'Google Form':i.owner?.email||'']
     };
@@ -102,7 +103,7 @@ router.get('/export', allow('admin','staff'),permit('exportInterviews'), async (
 });
 
 router.get('/import-template',allow('admin'),async(req,res,next)=>{try{
-  const sample=[{'Candidate Name':'Ankit Sinha','Candidate Email':'ankit@example.com','Candidate Mobile':'9876543210','Interview Date':'2026-08-15','Interview Time':'10:30','Technology':'Java Developer','Company Name':'Example Technologies','HR Name':'Priya Sharma','HR Email':'priya@example.com','HR Mobile':'9876500000','Interview Round':'Round 1','Status':'Scheduled','Selected Company':'','Remarks':''}];
+  const sample=[{'Candidate Name':'Ankit Sinha','Candidate Email':'ankit@example.com','Candidate Mobile':'9876543210','Interview Date':'15/08/2026','Interview Time':'10:30','Technology':'Java Developer','Company Name':'Example Technologies','HR Name':'Priya Sharma','HR Email':'priya@example.com','HR Mobile':'9876500000','Interview Round':'Round 1','Status':'Scheduled','Selected Company':'','Remarks':''}];
   const book=new ExcelJS.Workbook(),sheet=book.addWorksheet('Import Template'),headers=Object.keys(sample[0]);sheet.columns=headers.map(key=>({header:key,key,width:Math.max(18,key.length+3)}));sheet.addRow(sample[0]);sheet.getRow(1).font={bold:true,color:{argb:'FFFFFFFF'}};sheet.getRow(1).fill={type:'pattern',pattern:'solid',fgColor:{argb:'FF6D54DE'}};sheet.views=[{state:'frozen',ySplit:1}];const buffer=await book.xlsx.writeBuffer();
   res.setHeader('Content-Type','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');res.setHeader('Content-Disposition','attachment; filename="interview-import-template.xlsx"');res.send(buffer);
 }catch(e){next(e);}});
@@ -118,8 +119,8 @@ router.post('/import',allow('admin'),spreadsheet,async(req,res,next)=>{try{
     const r=rows[index],email=String(r['Candidate Email']||'').trim().toLowerCase();
     try{
       const owner=await User.findOne({email,role:'user'}).select('_id');
-      const date=r['Interview Date'] instanceof Date?r['Interview Date']:new Date(r['Interview Date']);
-      if(!r['Candidate Name']||!email||Number.isNaN(date.getTime())||!r['Company Name']||!r['HR Email'])throw new Error('Missing candidate, date, company or HR email');
+      const date=parseInterviewDate(r['Interview Date']);
+      if(!r['Candidate Name']||!email||!date||!r['Company Name']||!r['HR Email'])throw new Error('Missing candidate, date, company or HR email');
       await Interview.create({owner:owner?._id||req.user._id,candidateName:r['Candidate Name'],candidateEmail:email,candidateMobile:String(r['Candidate Mobile']),interviewDate:date,interviewTime:String(r['Interview Time']||'09:00'),technology:r.Technology||'Other',companyName:r['Company Name'],hrName:r['HR Name']||'Not provided',hrEmail:r['HR Email'],hrMobile:String(r['HR Mobile']||'Not provided'),rounds:r['Interview Round']?[String(r['Interview Round'])]:[],status:['Scheduled','In Progress','Selected','Placed','Rejected','On Hold'].includes(r.Status)?r.Status:'Scheduled',selectedCompanyName:r['Selected Company'],remarks:r.Remarks});
       imported++;
     }catch(e){errors.push({row:index+2,message:e.message});}

@@ -14,7 +14,7 @@ import {sheetRevision,editSheetResponse} from '../services/sheetEdits.js';
 const router=express.Router();
 router.use(auth,allow('admin','staff'),permit('googleSheet'));
 
-function parseDate(value){if(!value)return null;const text=String(value).trim();const native=new Date(text);if(!Number.isNaN(native.getTime()))return native;const parts=text.split(/[\/-]/).map(Number);if(parts.length===3){const [day,month,year]=parts;const date=new Date(year<100?2000+year:year,month-1,day);if(!Number.isNaN(date.getTime()))return date}return null}
+import {parseInterviewDate as parseDate, sheetDate} from '../utils/interviewDate.js';
 function isToday(value){const date=parseDate(value),now=new Date();return date&&date.getFullYear()===now.getFullYear()&&date.getMonth()===now.getMonth()&&date.getDate()===now.getDate()}
 function isTomorrow(value){const date=parseDate(value),tomorrow=new Date();tomorrow.setDate(tomorrow.getDate()+1);return date&&date.getFullYear()===tomorrow.getFullYear()&&date.getMonth()===tomorrow.getMonth()&&date.getDate()===tomorrow.getDate()}
 const credentialPath=fileURLToPath(new URL('../config/google-service-account.json',import.meta.url));
@@ -62,7 +62,10 @@ async function fetchSheet(){
   const sheets=google.sheets({version:'v4',auth:await sheetAuth()}),result=await sheets.spreadsheets.values.get({spreadsheetId,range});
   const [headers=[], ...values]=result.data.values||[];
   const rows=values.map((row,index)=>({row,index})).filter(({row})=>row.some(value=>clean(value))).map(({row,index})=>({__row:index+2,...Object.fromEntries(headers.map((header,column)=>[clean(header||`Column ${column+1}`),row[column]??'']))}));
-  return {spreadsheetId,headers:headers.map(String),rows,range,resolvedRange:result.data.range};
+  const tab = result.data.range.split('!').slice(0,-1).join('!');
+  const deletions = await AuditLog.distinct('details.revision', {action:'DELETE', resource:'sheet-response', 'details.spreadsheetId':spreadsheetId, 'details.tab':tab});
+  const removed = new Set(deletions);
+  return {spreadsheetId,headers:headers.map(String),rows:removed.size ? rows.filter(row=>!removed.has(sheetRevision(row))) : rows,range,resolvedRange:result.data.range,tab};
 }
 
 const headerValue=(header,item)=>{
@@ -74,7 +77,7 @@ const headerValue=(header,item)=>{
     candidateemail:()=>item.candidateEmail,
     candidatemobileno:()=>item.candidateMobile,
     candidatemobile:()=>item.candidateMobile,
-    interviewdate:()=>item.interviewDate instanceof Date?item.interviewDate.toISOString().slice(0,10):item.interviewDate,
+    interviewdate:()=>"'" + sheetDate(item.interviewDate),
     interviewtime:()=>item.interviewTime,
     technology:()=>item.technology,
     companyname:()=>item.companyName,
@@ -144,6 +147,22 @@ router.get('/normalized',async(req,res,next)=>{try{
   res.json(await getNormalizedSheetItems(req.user,req.query));
 }catch(e){if(e.code===403||e.code===404)e.status=502;next(e)}});
 
+router.delete('/:row', allow('admin'), async (req,res,next) => {
+  try {
+    const sheetRow = Number(req.params.row);
+    if (!Number.isSafeInteger(sheetRow) || sheetRow < 2) return res.status(400).json({message:'Invalid response row.'});
+    const {rows,spreadsheetId,tab} = await fetchSheet();
+    const row = rows.find(item => item.__row === sheetRow);
+    if (!row) return res.status(404).json({message:'This response is no longer in the workspace.'});
+    const revision = sheetRevision(row);
+    if (req.body?.revision !== revision) return res.status(409).json({message:'The response changed. Refresh and review it before deleting.'});
+    await AuditLog.create({user:req.user._id,action:'DELETE',resource:'sheet-response',ip:req.ip,
+      details:{spreadsheetId,tab,sheetRow,revision,candidate:pick(row,'Candidate Name')}});
+    pendingRead = undefined;
+    res.sendStatus(204);
+  } catch(error) {next(error)}
+});
+
 router.patch('/:row',allow('admin'),async(req,res,next)=>{try{
   const result=await editSheetResponse({
     sheetRow:Number(req.params.row),revision:req.body.revision,changes:req.body.changes,
@@ -189,9 +208,10 @@ router.patch('/:row/assignment',async(req,res,next)=>{try{
 
 router.get('/',async(req,res,next)=>{try{
   const {spreadsheetId,headers,rows}=await readSheet();
-  const dateHeader=headers.find(header=>/interview\s*date|date/i.test(String(header)))||headers[1];
+  const dateHeader=headers.find(header=>/^\s*interview\s*date\s*$/i.test(String(header)))||headers.find(header=>header.trim().toLowerCase()==='date');
   const scope=req.user.role==='admin'?'all':req.user.permissions?.googleSheetScope||'today';
-  const visible=scope==='today'?rows.filter(row=>isToday(row[dateHeader])):rows;
+  const scoped=scope==='today'?rows.filter(row=>isToday(row[dateHeader])):rows;
+  const visible=scoped.map(row=>dateHeader ? {...row,[dateHeader]:sheetDate(row[dateHeader]) || row[dateHeader]} : row);
   const search=clean(req.query.search).toLowerCase();
   const filtered=search?visible.filter(row=>Object.values(row).join(' ').toLowerCase().includes(search)):visible;
   if(req.query.page!==undefined){

@@ -1,3 +1,4 @@
+import pushRoutes, {startWebPushWorker} from './routes/webPush.js';
 import "dotenv/config";
 import {startSupportNotificationWorker} from "./services/supportNotifications.js";
 import express from "express";
@@ -35,6 +36,7 @@ app.use(
 app.use(express.json({ limit: "2mb" }));
 app.use("/uploads", express.static(path.resolve("uploads")));
 app.get("/api/health", (_, res) => res.json({ status: "ok" }));
+app.use("/api/web-push", pushRoutes);
 app.use("/api/booking-requests", bookingRequestRoutes);
 app.use("/api/interview-notifications", interviewNotificationRoutes);
 app.use("/api/auth", authRoutes);
@@ -62,6 +64,7 @@ mongoose
 
     app.listen(process.env.PORT || 5000, () => {
       startSupportNotificationWorker();
+      startWebPushWorker();
       console.log(`🚀 API running on port ${process.env.PORT || 5000}`);
     });
   })
