@@ -5,3 +5,7 @@ src/config/google-service-account.json
 src/uploads/*
 !src/uploads/.gitkeep
 .DS_Store
+.env.local
+.env.*.local
+/uploads/*
+!/uploads/.gitkeep
