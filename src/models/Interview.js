@@ -11,6 +11,8 @@ const notPastDate = value => {
 };
 
 const interviewSchema = new mongoose.Schema({
+  sheetQuestions: {type:[String], select:false, default:undefined},
+  questions: {type:[String], select:false, default:undefined},
   owner: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
   assignedStaff: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
   candidateName: { type: String, required: true, trim: true, validate: { validator: validName, message: 'Please enter a valid candidate name.' } },

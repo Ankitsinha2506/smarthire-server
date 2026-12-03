@@ -1,3 +1,4 @@
+import {questionLines} from '../services/questionText.js';
 import {parseInterviewDate, sheetDate} from '../utils/interviewDate.js';
 import {compareSchedule} from '../utils/schedule.js';
 import {syncSupportNotifications, processSupportNotifications} from '../services/supportNotifications.js';
@@ -103,7 +104,7 @@ router.get('/export', allow('admin','staff'),permit('exportInterviews'), async (
 });
 
 router.get('/import-template',allow('admin'),async(req,res,next)=>{try{
-  const sample=[{'Candidate Name':'Ankit Sinha','Candidate Email':'ankit@example.com','Candidate Mobile':'9876543210','Interview Date':'15/08/2026','Interview Time':'10:30','Technology':'Java Developer','Company Name':'Example Technologies','HR Name':'Priya Sharma','HR Email':'priya@example.com','HR Mobile':'9876500000','Interview Round':'Round 1','Status':'Scheduled','Selected Company':'','Remarks':''}];
+  const sample=[{'Candidate Name':'Ankit Sinha','Candidate Email':'ankit@example.com','Candidate Mobile':'9876543210','Interview Date':'15/08/2026','Interview Time':'10:30','Technology':'Java Developer','Company Name':'Example Technologies','HR Name':'Priya Sharma','HR Email':'priya@example.com','HR Mobile':'9876500000','Interview Round':'Round 1','Status':'Scheduled','Selected Company':'','Remarks':'','Questions':''}];
   const book=new ExcelJS.Workbook(),sheet=book.addWorksheet('Import Template'),headers=Object.keys(sample[0]);sheet.columns=headers.map(key=>({header:key,key,width:Math.max(18,key.length+3)}));sheet.addRow(sample[0]);sheet.getRow(1).font={bold:true,color:{argb:'FFFFFFFF'}};sheet.getRow(1).fill={type:'pattern',pattern:'solid',fgColor:{argb:'FF6D54DE'}};sheet.views=[{state:'frozen',ySplit:1}];const buffer=await book.xlsx.writeBuffer();
   res.setHeader('Content-Type','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');res.setHeader('Content-Disposition','attachment; filename="interview-import-template.xlsx"');res.send(buffer);
 }catch(e){next(e);}});
@@ -121,7 +122,7 @@ router.post('/import',allow('admin'),spreadsheet,async(req,res,next)=>{try{
       const owner=await User.findOne({email,role:'user'}).select('_id');
       const date=parseInterviewDate(r['Interview Date']);
       if(!r['Candidate Name']||!email||!date||!r['Company Name']||!r['HR Email'])throw new Error('Missing candidate, date, company or HR email');
-      await Interview.create({owner:owner?._id||req.user._id,candidateName:r['Candidate Name'],candidateEmail:email,candidateMobile:String(r['Candidate Mobile']),interviewDate:date,interviewTime:String(r['Interview Time']||'09:00'),technology:r.Technology||'Other',companyName:r['Company Name'],hrName:r['HR Name']||'Not provided',hrEmail:r['HR Email'],hrMobile:String(r['HR Mobile']||'Not provided'),rounds:r['Interview Round']?[String(r['Interview Round'])]:[],status:['Scheduled','In Progress','Selected','Placed','Rejected','On Hold'].includes(r.Status)?r.Status:'Scheduled',selectedCompanyName:r['Selected Company'],remarks:r.Remarks});
+      await Interview.create({questions:questionLines(String(r.Questions || '')),owner:owner?._id||req.user._id,candidateName:r['Candidate Name'],candidateEmail:email,candidateMobile:String(r['Candidate Mobile']),interviewDate:date,interviewTime:String(r['Interview Time']||'09:00'),technology:r.Technology||'Other',companyName:r['Company Name'],hrName:r['HR Name']||'Not provided',hrEmail:r['HR Email'],hrMobile:String(r['HR Mobile']||'Not provided'),rounds:r['Interview Round']?[String(r['Interview Round'])]:[],status:['Scheduled','In Progress','Selected','Placed','Rejected','On Hold'].includes(r.Status)?r.Status:'Scheduled',selectedCompanyName:r['Selected Company'],remarks:r.Remarks});
       imported++;
     }catch(e){errors.push({row:index+2,message:e.message});}
   }
@@ -170,6 +171,8 @@ router.post('/',permit('createInterview'), fields, async (req, res, next) => {
       body.candidateEmail = req.user.email;
       body.candidateMobile = req.user.phone;
     }
+    delete body.questions;
+    delete body.sheetQuestions;
     if (req.files?.resume) body.resume = { name:req.files.resume[0].originalname,path:req.files.resume[0].filename,mimetype:req.files.resume[0].mimetype };
     if (req.files?.introduction) body.introduction = { name:req.files.introduction[0].originalname,path:req.files.introduction[0].filename,mimetype:req.files.introduction[0].mimetype };
     if (req.user.role === 'staff') {

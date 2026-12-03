@@ -9,6 +9,7 @@ const userSchema = new mongoose.Schema({
   password: { type: String, required: true },
   role: { type: String, enum: ['admin', 'staff', 'user'], default: 'user' },
   permissions: {
+    questions: {type:Boolean, default:false},
     dashboard: { type: Boolean, default: true },
     interviews: { type: Boolean, default: true },
     createInterview: { type: Boolean, default: true },

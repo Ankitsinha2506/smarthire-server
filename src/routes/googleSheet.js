@@ -117,20 +117,36 @@ export async function appendInterviewToSheet(item){
   return {updatedRange:result.data.updates?.updatedRange,updatedRows:result.data.updates?.updatedRows||1};
 }
 
-export async function getNormalizedSheetItems(user,query={}){
-  const {spreadsheetId,rows}=await readSheet(),scope=user.role==='admin'?'all':user.permissions?.googleSheetScope||'today';
+export async function getNormalizedSheetItems(user,query={},forQuestionSync=false){
+  const {spreadsheetId,tab,rows}=await readSheet(),scope=user.role==='admin'?'all':user.permissions?.googleSheetScope||'today';
   const assignments=await GoogleSheetAssignment.find({spreadsheetId,sheetRow:{$in:rows.map(row=>row.__row)}}).populate('assignedStaff','name email phone').lean();
   const assignmentByRow=new Map(assignments.map(item=>[item.sheetRow,item.assignedStaff||[]]));
   let items=rows.map(row=>({
+    ...(forQuestionSync ? {timestamp:pick(row,'Timestamp'),sheetQuestions:pick(row,'Questions','Interview Questions','Questions Asked')} : {}),
     _id:`sheet-${row.__row}`,revision:sheetRevision(row),source:'google-sheet',sheetRow:row.__row,candidateName:pick(row,'Candidate Name'),candidateEmail:pick(row,'Candidate Email ID','Candidate Email'),candidateMobile:pick(row,'Candidate Mobile No.','Candidate Mobile No','Candidate Mobile'),interviewDate:normalizedDate(pick(row,'Interview Date')),interviewDateKey:localDateKey(normalizedDate(pick(row,'Interview Date'))),interviewTime:pick(row,'Interview Time'),technology:pick(row,'Technology'),companyName:pick(row,'Company Name'),hrName:pick(row,'HR Name','HR Name '),hrEmail:pick(row,'HR Email'),hrMobile:pick(row,'HR Mobile No','HR Mobile No.','HR Mobile'),rounds:[pick(row,'No. of Rounds','Interview Round')].filter(Boolean),status:pick(row,'Interview Status','Status')||'Scheduled',selectedCompanyName:pick(row,'Selected Company Name'),remarks:pick(row,'Remarks'),resumeUrl:pick(row,'Upload your Resume'),introductionUrl:pick(row,'Candidate Introduction'),assignedStaff:assignmentByRow.get(row.__row)||[]
   })).filter(item=>item.candidateName);
   // Application submissions live in MongoDB and are also copied to Sheets. Keep
   // them from appearing twice in the combined interview list and Excel export.
   const emails=[...new Set(items.map(item=>clean(item.candidateEmail).toLowerCase()).filter(Boolean))];
+  const mirroredQuestions = new Map();
   if(emails.length){
     const databaseItems=await Interview.find({candidateEmail:{$in:emails}}).select('candidateEmail interviewDate interviewTime companyName').lean();
     const duplicateKey=item=>[clean(item.candidateEmail).toLowerCase(),localDateKey(item.interviewDate),normalizedTime(item.interviewTime),clean(item.companyName).toLowerCase()].join('|');
     const databaseKeys=new Set(databaseItems.map(duplicateKey));
+    if(forQuestionSync) {
+      const byKey = new Map();
+      for(const record of databaseItems) {
+        const key=duplicateKey(record);
+        byKey.set(key,byKey.has(key) ? null : String(record._id));
+      }
+      for(const item of items) {
+        const id=byKey.get(duplicateKey(item));
+        if(!id || !item.sheetQuestions) continue;
+        const questions=mirroredQuestions.get(id) || new Set();
+        for(const line of item.sheetQuestions.split(/\r?\n/)) if(line.trim()) questions.add(line.trim());
+        mirroredQuestions.set(id,questions);
+      }
+    }
     items=items.filter(item=>!databaseKeys.has(duplicateKey(item)));
   }
   if(scope==='today')items=items.filter(item=>query.upcoming==='tomorrow'?isTomorrow(item.interviewDate):isToday(item.interviewDate));
@@ -140,7 +156,7 @@ export async function getNormalizedSheetItems(user,query={}){
   if(query.technology)items=items.filter(item=>item.technology===query.technology);
   if(query.search){const search=clean(query.search).toLowerCase();items=items.filter(item=>[item.candidateName,item.candidateEmail,item.candidateMobile,item.companyName,item.technology,item.hrName].some(value=>clean(value).toLowerCase().includes(search)))}
   items.sort((a,b)=>(b.interviewDate?.getTime()||0)-(a.interviewDate?.getTime()||0));
-  return {items,total:items.length,scope};
+  return {items,total:items.length,scope,...(forQuestionSync ? {spreadsheetId,tab,mirroredQuestions} : {})};
 }
 
 router.get('/normalized',async(req,res,next)=>{try{
@@ -207,7 +223,11 @@ router.patch('/:row/assignment',async(req,res,next)=>{try{
 }catch(e){next(e)}});
 
 router.get('/',async(req,res,next)=>{try{
-  const {spreadsheetId,headers,rows}=await readSheet();
+  const data=await readSheet(), spreadsheetId=data.spreadsheetId;
+  // Staff access to question text is resolved by assignment in the questions API.
+  const headers=req.user.role==='admin' ? data.headers : data.headers.filter(header=>!['questions','interview questions','questions asked'].includes(clean(header).toLowerCase()));
+  const rows=req.user.role==='admin' ? data.rows : data.rows.map(row=>Object.fromEntries(['__row',...headers.map(clean)].map(key=>[key,row[key]])));
+
   const dateHeader=headers.find(header=>/^\s*interview\s*date\s*$/i.test(String(header)))||headers.find(header=>header.trim().toLowerCase()==='date');
   const scope=req.user.role==='admin'?'all':req.user.permissions?.googleSheetScope||'today';
   const scoped=scope==='today'?rows.filter(row=>isToday(row[dateHeader])):rows;
