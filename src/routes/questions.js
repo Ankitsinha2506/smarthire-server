@@ -23,10 +23,11 @@ router.use(auth,(req,res,next)=>{
 async function scopes(user) {
   const sheet = {visible:true};
   if(process.env.GOOGLE_SHEETS_ENABLED === 'false') sheet.visible = {$exists:false};
-  if(user.role==='admin') return {database:{},sheet};
-  if(user.role==='user') return {database:{candidateEmail:user.email},sheet:{...sheet,candidateEmail:user.email}};
+  const notDeleted = {deleted:{$ne:true}};
+  if(user.role==='admin') return {database:notDeleted,sheet};
+  if(user.role==='user') return {database:{...notDeleted,candidateEmail:user.email},sheet:{...sheet,candidateEmail:user.email}};
   const assignments = await Assignment.find({assignedStaff:user._id}).select('spreadsheetId sheetRow').lean();
-  return {database:{assignedStaff:user._id},sheet:{...sheet,$or:assignments.length
+  return {database:{...notDeleted,assignedStaff:user._id},sheet:{...sheet,$or:assignments.length
     ? assignments.map(({spreadsheetId,sheetRow})=>({spreadsheetId,sheetRow})) : [{_id:null}]}};
 }
 
@@ -61,8 +62,57 @@ function records(access, query) {
     {$project:{candidateName:1,candidateEmail:1,companyName:1,technology:1,rounds:1,interviewDate:1,interviewTime:1,
       source:{$literal:source},questions:{$setUnion:[{$ifNull:['$questions',[]]},{$ifNull:['$sheetQuestions',[]]}]}}}
   ];
+  const parseTimeExpr = {
+    $let: {
+      vars: {
+        m: {
+          $regexFind: {
+            input: { $trim: { input: { $ifNull: ['$interviewTime', ''] } } },
+            regex: '^(\\d{1,2}):(\\d{2})(?::\\d{2})?\\s*(AM|PM)?$',
+            options: 'i',
+          },
+        },
+      },
+      in: {
+        $cond: [
+          { $eq: ['$$m', null] },
+          9999,
+          {
+            $let: {
+              vars: {
+                rawH: { $toInt: { $arrayElemAt: ['$$m.captures', 0] } },
+                min: { $toInt: { $arrayElemAt: ['$$m.captures', 1] } },
+                ampm: { $toUpper: { $ifNull: [{ $arrayElemAt: ['$$m.captures', 2] }, ''] } },
+              },
+              in: {
+                $add: [
+                  {
+                    $multiply: [
+                      {
+                        $switch: {
+                          branches: [
+                            { case: { $and: [{ $eq: ['$$ampm', 'AM'] }, { $eq: ['$$rawH', 12] }] }, then: 0 },
+                            { case: { $and: [{ $eq: ['$$ampm', 'PM'] }, { $lt: ['$$rawH', 12] }] }, then: { $add: ['$$rawH', 12] } },
+                          ],
+                          default: '$$rawH',
+                        },
+                      },
+                      60,
+                    ],
+                  },
+                  '$$min',
+                ],
+              },
+            },
+          },
+        ],
+      },
+    },
+  };
   return [...branch(access.database,'database'),{$unionWith:{coll:SheetInterview.collection.name,pipeline:branch(access.sheet,'sheet')}},
-    {$sort:{interviewDate:-1,candidateName:1,companyName:1,_id:1}}];
+    {$addFields:{sortMinutes:parseTimeExpr}},
+    {$sort:{interviewDate:-1,sortMinutes:1,candidateName:1,companyName:1,_id:1}},
+    {$project:{sortMinutes:0}}];
 }
 router.get('/',async(req,res,next)=>{
   try {

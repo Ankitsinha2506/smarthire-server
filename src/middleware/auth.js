@@ -8,6 +8,14 @@ export const auth = async (req, res, next) => {
     const decoded = jwt.verify(token, process.env.JWT_SECRET);
     const user = await User.findById(decoded.id).select('-password');
     if (!user || !user.active) return res.status(401).json({ message: 'Account unavailable' });
+    // SEC-04: Invalidate JWTs issued before the user's last password change/reset.
+    const changedAt = Math.max(
+      user.passwordChangedAt?.getTime() || 0,
+      user.passwordResetAt?.getTime() || 0
+    );
+    if (changedAt && typeof decoded.iat === 'number' && decoded.iat * 1000 < changedAt - 1000) {
+      return res.status(401).json({ message: 'Password was changed. Please sign in again.' });
+    }
     req.user = user;
     next();
   } catch { res.status(401).json({ message: 'Invalid or expired session' }); }

@@ -5,6 +5,7 @@
   "scripts": {
     "dev": "node src/index.js",
     "start": "node src/index.js",
+    "test": "node --test src/middleware/*.test.js src/services/*.test.js src/utils/*.test.js src/routes/*.test.js",
     "seed": "node src/seed.js",
     "migrate:database": "node src/migrateDatabase.js",
     "check:notifications": "node src/checkSupportNotifications.js"

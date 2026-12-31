@@ -109,7 +109,7 @@ function localDateKey(value) {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
 }
 let pendingRead;
-function readSheet() {
+export function readSheet() {
   // Share concurrent reads only; subsequent requests still receive fresh Sheet data.
   if (!pendingRead)
     pendingRead = fetchSheet().finally(() => {
@@ -124,10 +124,14 @@ async function fetchSheet() {
       headers: [],
       rows: [],
     };
-  const spreadsheetId =
-      process.env.GOOGLE_SHEET_ID ||
-      "1x6e-HHjc8B5gjmBO2TxcMi-IREHlbhZxAzSN_Z_ooPg",
+  const spreadsheetId = process.env.GOOGLE_SHEET_ID,
     range = process.env.GOOGLE_SHEET_RANGE || "'Form Responses 1'!A:ZZ";
+  if (!spreadsheetId) {
+    throw Object.assign(
+      new Error("GOOGLE_SHEET_ID is not configured"),
+      { status: 503 },
+    );
+  }
   const sheets = google.sheets({ version: "v4", auth: await sheetAuth() }),
     result = await sheets.spreadsheets.values.get({ spreadsheetId, range });
   const [headers = [], ...values] = result.data.values || [];
@@ -309,16 +313,18 @@ export async function getNormalizedSheetItems(
     const databaseItems = await Interview.find({
       candidateEmail: { $in: emails },
     })
-      .select("candidateEmail interviewDate interviewTime companyName")
+      .select("candidateEmail interviewDate interviewTime companyName syncKey sheetRevision")
       .lean();
     const duplicateKey = (item) =>
       [
         clean(item.candidateEmail).toLowerCase(),
         localDateKey(item.interviewDate),
-        normalizedTime(item.interviewTime),
-        clean(item.companyName).toLowerCase(),
+        normalizedTime(item.interviewTime || "00:00"),
+        clean(item.companyName || "Not specified").toLowerCase(),
       ].join("|");
     const databaseKeys = new Set(databaseItems.map(duplicateKey));
+    const databaseSyncKeys = new Set(databaseItems.map((d) => d.syncKey).filter(Boolean));
+    const databaseRevisions = new Set(databaseItems.map((d) => d.sheetRevision).filter(Boolean));
     if (forQuestionSync) {
       const byKey = new Map();
       for (const record of databaseItems) {
@@ -334,7 +340,13 @@ export async function getNormalizedSheetItems(
         mirroredQuestions.set(id, questions);
       }
     }
-    items = items.filter((item) => !databaseKeys.has(duplicateKey(item)));
+    items = items.filter((item) => {
+      const key = duplicateKey(item);
+      if (databaseKeys.has(key)) return false;
+      if (databaseSyncKeys.has(key)) return false;
+      if (item.revision && databaseRevisions.has(item.revision)) return false;
+      return true;
+    });
   }
   if (scope === "today")
     items = items.filter((item) =>
@@ -583,12 +595,53 @@ router.get("/", async (req, res, next) => {
         : row,
     );
     const search = clean(req.query.search).toLowerCase();
-    const filtered = search
-      ? visible.filter((row) =>
-          Object.values(row).join(" ").toLowerCase().includes(search),
-        )
-      : visible;
+    const techFilter = clean(req.query.technology).toLowerCase();
+    const statusFilter = clean(req.query.status).toLowerCase();
+    const roundFilter = clean(req.query.round).toLowerCase();
+    const fromDate = req.query.from ? new Date(req.query.from) : null;
+    if (fromDate && !Number.isNaN(fromDate.getTime())) fromDate.setHours(0, 0, 0, 0);
+    const toDate = req.query.to ? new Date(req.query.to) : null;
+    if (toDate && !Number.isNaN(toDate.getTime())) toDate.setHours(23, 59, 59, 999);
+
+    const uniqueSorted = (vals) =>
+      [...new Set(vals.map(clean).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+
+    const filterOptions = {
+      technologies: uniqueSorted(scoped.map((r) => pick(r, "Technology", "Domain"))),
+      statuses: uniqueSorted(scoped.map((r) => pick(r, "Interview Status", "Status"))),
+      rounds: uniqueSorted(scoped.map((r) => pick(r, "No. of Rounds", "Interview Round", "Round"))),
+    };
+
+    const filtered = visible.filter((row, idx) => {
+      const rawRow = scoped[idx];
+      if (techFilter && pick(rawRow, "Technology", "Domain").toLowerCase() !== techFilter) return false;
+      if (statusFilter && pick(rawRow, "Interview Status", "Status").toLowerCase() !== statusFilter) return false;
+      if (roundFilter && pick(rawRow, "No. of Rounds", "Interview Round", "Round").toLowerCase() !== roundFilter) return false;
+      if (dateHeader && ((fromDate && !Number.isNaN(fromDate.getTime())) || (toDate && !Number.isNaN(toDate.getTime())))) {
+        const d = parseDate(rawRow[dateHeader]);
+        if (!d || Number.isNaN(d.getTime())) return false;
+        if (fromDate && !Number.isNaN(fromDate.getTime()) && d < fromDate) return false;
+        if (toDate && !Number.isNaN(toDate.getTime()) && d > toDate) return false;
+      }
+      if (search && !Object.values(row).join(" ").toLowerCase().includes(search)) return false;
+      return true;
+    });
     if (req.query.page !== undefined) {
+      if (String(req.query.limit).toLowerCase() === "all") {
+        return res.json({
+          total: filtered.length,
+          page: 1,
+          pages: 1,
+          limit: "all",
+          headers: headers.map(String),
+          rows: filtered,
+          scope,
+          dateHeader,
+          spreadsheetId,
+          responseTotal: visible.length,
+          filterOptions,
+        });
+      }
       const { page, limit } = pagination(req.query);
       const { offset, ...meta } = pageMeta(filtered.length, page, limit);
       return res.json({
@@ -599,6 +652,7 @@ router.get("/", async (req, res, next) => {
         dateHeader,
         spreadsheetId,
         responseTotal: visible.length,
+        filterOptions,
       });
     }
     res.json({
@@ -608,6 +662,7 @@ router.get("/", async (req, res, next) => {
       scope,
       dateHeader,
       spreadsheetId,
+      filterOptions,
     });
   } catch (e) {
     if (e.code === 403 || e.code === 404) e.status = 502;

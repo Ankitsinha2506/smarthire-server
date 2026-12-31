@@ -45,12 +45,13 @@ export function startWebPushWorker() {
   async function poll() {
     try {
       const subscriptions = await Subscription.find().populate('user','role active permissions');
+      // PERF-01: Hoist latest interview query outside the subscriber loop to eliminate N+1 queries.
+      const latest = subscriptions.length ? await Interview.findOne().sort({_id:-1}).select('_id') : null;
       const rows = new Map();
       for (const sub of subscriptions) {
         try {
           const user = sub.user;
           if (!user?.active || !['admin','staff'].includes(user.role) || (user.role==='staff' && user.permissions?.interviews===false)) {await sub.deleteOne(); continue;}
-          const latest = await Interview.findOne().sort({_id:-1}).select('_id');
           let row = null;
           if (canReadSheet(user)) {
             const scope = user.role==='admin'?'all':user.permissions?.googleSheetScope || 'today';

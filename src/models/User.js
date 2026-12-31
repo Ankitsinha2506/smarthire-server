@@ -20,6 +20,8 @@ const userSchema = new mongoose.Schema({
   },
   phone: { type: String, trim: true, validate: { validator: value => !value || validIndianMobile(value), message: 'Please enter a valid 10-digit phone number.' } },
   active: { type: Boolean, default: true },
+  placed: { type: Boolean, default: false },
+  placedAt: Date,
   lastLogin: Date,
   passwordChangedAt: Date,
   passwordResetAt: Date,

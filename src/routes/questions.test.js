@@ -20,7 +20,7 @@ test('question access requires an explicit admin grant for staff and candidates'
 
 test('candidate search restricts both database and sheet records to account email',async t=>{
   t.mock.method(Interview,'aggregate',async pipeline=>{
-    assert.deepEqual(pipeline[0].$match.$and[0],{candidateEmail:'person@example.test'});
+    assert.deepEqual(pipeline[0].$match.$and[0],{candidateEmail:'person@example.test',deleted:{$ne:true}});
     const sheet=pipeline.find(stage=>stage.$unionWith).$unionWith.pipeline;
     assert.equal(sheet[0].$match.$and[0].candidateEmail,'person@example.test');
     assert.equal(pipeline[0].$match.$and[1].companyName.test('AcmeX'),false);
@@ -40,7 +40,7 @@ test('candidate cannot submit questions or upload Excel',()=>{
 test('uploading Excel applies assignment scope to each row and supports safe repeated questions',async t=>{
   t.mock.method(Assignment,'find',()=>({select:()=>({lean:async()=>[{spreadsheetId:'book',sheetRow:8}]})}));
   t.mock.method(Interview,'updateOne',async(filter,update)=>{
-    assert.deepEqual(filter.$and[0],{assignedStaff:'staff-id'});
+    assert.deepEqual(filter.$and[0],{assignedStaff:'staff-id',deleted:{$ne:true}});
     assert.deepEqual(update.$addToSet.questions.$each,['Question one?']);
     return {matchedCount:1};
   });

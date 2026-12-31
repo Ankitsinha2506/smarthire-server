@@ -13,16 +13,35 @@ import Interview from '../models/Interview.js';
 import User from '../models/User.js';
 import AuditLog from '../models/AuditLog.js';
 import { auth, allow, permit } from '../middleware/auth.js';
+import { escapeSearchRegex } from '../middleware/security.js';
 import { appendInterviewToSheet, getNormalizedSheetItems } from './googleSheet.js';
+import { buildInterviewSyncKey, parseSheetRowNumber, syncInterviewsFromSheet } from '../services/interviewSheetSync.js';
 
 const router = express.Router();
-const storage = multer.diskStorage({ destination: 'uploads/', filename: (_, file, cb) => cb(null, `${Date.now()}-${Math.round(Math.random()*1e9)}${path.extname(file.originalname)}`) });
-const upload = multer({ storage, limits: { fileSize: 100 * 1024 * 1024 }, fileFilter: (_, file, cb) => cb(null, ['application/pdf','image/jpeg','image/png','application/msword','application/vnd.openxmlformats-officedocument.wordprocessingml.document'].includes(file.mimetype)) });
+const ALLOWED_UPLOAD_EXT = {
+  'application/pdf': '.pdf',
+  'image/jpeg': '.jpg',
+  'image/png': '.png',
+  'application/msword': '.doc',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': '.docx',
+};
+const storage = multer.diskStorage({
+  destination: 'uploads/',
+  filename: (_, file, cb) => {
+    const ext = ALLOWED_UPLOAD_EXT[file.mimetype] || '.bin';
+    cb(null, `${Date.now()}-${Math.round(Math.random() * 1e9)}${ext}`);
+  },
+});
+const upload = multer({
+  storage,
+  limits: { fileSize: 15 * 1024 * 1024 },
+  fileFilter: (_, file, cb) => cb(null, Object.prototype.hasOwnProperty.call(ALLOWED_UPLOAD_EXT, file.mimetype)),
+});
 const fields = upload.fields([{ name: 'resume', maxCount: 1 }, { name: 'introduction', maxCount: 1 }]);
 const spreadsheet = multer({storage:multer.memoryStorage(),limits:{fileSize:10*1024*1024}}).single('file');
 
 function queryFrom(req) {
-  const q = {};
+  const q = { deleted: { $ne: true } };
   if (req.user.role === 'user') q.owner = req.user._id;
   if (req.query.status) q.status = req.query.status;
   if (req.query.technology) q.technology = req.query.technology;
@@ -31,11 +50,59 @@ function queryFrom(req) {
     if (req.query.from) q.interviewDate.$gte = new Date(req.query.from);
     if (req.query.to) { const d = new Date(req.query.to); d.setHours(23,59,59,999); q.interviewDate.$lte = d; }
   }
-  if (req.query.search) q.$or = ['candidateName','candidateEmail','companyName','technology'].map(k => ({ [k]: { $regex: req.query.search, $options: 'i' } }));
+  if (req.query.search) {
+    const safeSearch = escapeSearchRegex(req.query.search);
+    if (safeSearch) {
+      q.$or = ['candidateName','candidateEmail','companyName','technology'].map(k => ({ [k]: { $regex: safeSearch, $options: 'i' } }));
+    }
+  }
   return q;
 }
 
 router.use(auth);
+// Public-safe list of active support staff (name & id only) for student/admin support requests.
+router.get('/support-staff-options', async (_req, res, next) => {
+  try {
+    const staff = await User.find({ role: 'staff', active: true })
+      .select('name')
+      .sort({ name: 1 })
+      .lean();
+    res.json(staff);
+  } catch (e) { next(e); }
+});
+
+router.get('/pending-support-requests', allow('admin', 'staff'), async (req, res, next) => {
+  try {
+    const filter = {
+      deleted: { $ne: true },
+      requestedStaff: { $exists: true, $ne: null },
+      supportRequestStatus: 'Pending',
+    };
+    if (req.user.role === 'staff') {
+      filter.requestedStaff = req.user._id;
+    }
+    const items = await Interview.find(filter)
+      .populate('requestedStaff', 'name')
+      .select('candidateName interviewDate interviewTime companyName technology requestedStaff supportRequestStatus')
+      .sort({ interviewDate: 1, interviewTime: 1 })
+      .limit(20)
+      .lean();
+    res.json(items);
+  } catch (e) { next(e); }
+});
+
+router.get('/calendar', permit('interviews'), async (req, res, next) => {
+  try {
+    const query = queryFrom(req);
+    const items = await Interview.find(query)
+      .select('candidateName interviewDate interviewTime technology companyName status source assignedStaff')
+      .sort({ interviewDate: 1, interviewTime: 1 })
+      .limit(2000)
+      .lean();
+    res.json({ items, total: items.length });
+  } catch (e) { next(e); }
+});
+
 router.get('/',permit('interviews'), async (req, res, next) => {
   try {
     const {page, limit} = pagination(req.query);
@@ -50,16 +117,33 @@ router.get('/',permit('interviews'), async (req, res, next) => {
     const window = slots.slice(offset, offset + limit);
     const ids = window.filter(slot => slot.source !== 'google-sheet').map(slot => slot._id);
     const records = ids.length ? await Interview.find({...query, _id: {$in: ids}})
-      .populate('owner','name email').populate('assignedStaff','name email phone').lean() : [];
+      .populate('owner','name email').populate('assignedStaff','name email phone').populate('requestedStaff','name email phone').lean() : [];
     const byId = new Map(records.map(record => [String(record._id), record]));
     const items = window.map(slot => slot.source === 'google-sheet' ? slot : byId.get(String(slot._id))).filter(Boolean);
     res.json({...meta, items});
   } catch (e) { next(e); }
 });
 
+router.post('/sync-sheet', allow('admin'), async (req, res, next) => {
+  try {
+    const result = await syncInterviewsFromSheet();
+    await AuditLog.create({
+      user: req.user._id,
+      action: 'IMPORT',
+      resource: 'sheet-sync',
+      details: result,
+      ip: req.ip,
+    });
+    res.json(result);
+  } catch (e) { next(e); }
+});
+
 router.get('/stats',permit('dashboard'), async (req, res, next) => {
   try {
-    const base = req.user.role === 'user' ? { owner: req.user._id } : req.user.role==='staff'?{assignedStaff:req.user._id}:{};
+    const base = {
+      deleted: { $ne: true },
+      ...(req.user.role === 'user' ? { owner: req.user._id } : req.user.role==='staff'?{assignedStaff:req.user._id}:{}),
+    };
     if(req.query.from||req.query.to){base.interviewDate={};if(req.query.from)base.interviewDate.$gte=new Date(req.query.from);if(req.query.to){const end=new Date(req.query.to);end.setHours(23,59,59,999);base.interviewDate.$lte=end;}}
     const [total, scheduled, selected, inProgress, tech] = await Promise.all([
       Interview.countDocuments(base), Interview.countDocuments({...base,status:'Scheduled'}), Interview.countDocuments({...base,status:{$in:['Selected','Placed']}}),
@@ -71,7 +155,7 @@ router.get('/stats',permit('dashboard'), async (req, res, next) => {
 
 router.get('/staff-workload',allow('admin','staff'),permit('dashboard'),async(req,res,next)=>{try{
   const range={};if(req.query.from)range.$gte=new Date(req.query.from);if(req.query.to){const end=new Date(req.query.to);end.setHours(23,59,59,999);range.$lte=end;}
-  const match=Object.keys(range).length?{interviewDate:range}:{};
+  const match={ deleted: { $ne: true }, ...(Object.keys(range).length?{interviewDate:range}:{}) };
   if(req.user.role==='staff')match.assignedStaff=req.user._id;
   const items=await Interview.find(match).populate('assignedStaff','name email phone').select('candidateName candidateEmail companyName technology interviewDate interviewTime status assignedStaff').sort({interviewTime:1});
   if(req.user.role==='staff')return res.json({total:items.length,interviews:items});
@@ -131,14 +215,14 @@ router.post('/import',allow('admin'),spreadsheet,async(req,res,next)=>{try{
 }catch(e){next(e);}});
 
 router.patch('/:id/placement',allow('user'),async(req,res,next)=>{try{
-  const item=await Interview.findOne({_id:req.params.id,owner:req.user._id,status:{$in:['Selected','Placed']}});
+  const item=await Interview.findOne({_id:req.params.id,owner:req.user._id,deleted:{$ne:true},status:{$in:['Selected','Placed']}});
   if(!item)return res.status(404).json({message:'Only your selected interview can be marked as placed'});
   item.status=req.body.placed===false?'Selected':'Placed';item.placedAt=req.body.placed===false?undefined:new Date();await item.save();
   await AuditLog.create({user:req.user._id,action:'UPDATE',details:{interviewId:item._id,candidate:item.candidateName,status:item.status},ip:req.ip});res.json(item);
 }catch(e){next(e);}});
 
 router.patch('/:id/staff-self',allow('staff'),permit('selfAssign'),async(req,res,next)=>{try{
-  const item=await Interview.findById(req.params.id);
+  const item=await Interview.findOne({_id:req.params.id,deleted:{$ne:true}});
   if(!item)return res.status(404).json({message:'Interview not found'});
   const staffId=String(req.user._id),assigned=item.assignedStaff.some(id=>String(id)===staffId);
   if(req.body.assigned===false&&assigned)item.assignedStaff=item.assignedStaff.filter(id=>String(id)!==staffId);
@@ -150,6 +234,66 @@ router.patch('/:id/staff-self',allow('staff'),permit('selfAssign'),async(req,res
   await item.populate('assignedStaff','name email phone');res.json(item);
 }catch(e){next(e);}});
 
+const sendInterviewFile = (field) => async (req, res, next) => {
+  try {
+    if (!/^[a-f0-9]{24}$/i.test(req.params.id)) return res.status(400).json({ message: 'Invalid interview' });
+    const item = await Interview.findOne({ _id: req.params.id, deleted: { $ne: true } }).select(`owner ${field}`).lean();
+    if (!item || (req.user.role === 'user' && String(item.owner) !== String(req.user._id))) {
+      return res.status(404).json({ message: 'Interview not found' });
+    }
+    const file = item[field];
+    if (!file?.path) return res.status(404).json({ message: 'File not found' });
+    const uploadsDir = path.resolve('uploads');
+    const resolved = path.resolve(uploadsDir, path.basename(file.path));
+    if (!resolved.startsWith(uploadsDir + path.sep)) return res.status(400).json({ message: 'Invalid file path' });
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    return res.download(resolved, path.basename(file.name || resolved), (err) => {
+      if (err && !res.headersSent) res.status(404).json({ message: 'File not available on server' });
+    });
+  } catch (e) { next(e); }
+};
+router.get('/:id/resume', permit('interviews'), sendInterviewFile('resume'));
+router.get('/:id/introduction', permit('interviews'), sendInterviewFile('introduction'));
+
+router.patch('/:id/support-request', allow('admin','staff'), async (req, res, next) => {
+  try {
+    if (!/^[a-f0-9]{24}$/i.test(req.params.id)) return res.status(400).json({ message: 'Invalid interview' });
+    const decision = req.body.decision;
+    if (!['Accepted', 'Declined'].includes(decision)) {
+      return res.status(400).json({ message: 'Decision must be Accepted or Declined' });
+    }
+    const item = await Interview.findOne({ _id: req.params.id, deleted: { $ne: true } });
+    if (!item || !item.requestedStaff) {
+      return res.status(404).json({ message: 'Support request not found' });
+    }
+    if (req.user.role === 'staff' && String(item.requestedStaff) !== String(req.user._id)) {
+      return res.status(403).json({ message: 'Only the requested staff member or an admin can respond.' });
+    }
+    item.supportRequestStatus = decision;
+    if (decision === 'Accepted') {
+      const targetId = String(item.requestedStaff);
+      if (!item.assignedStaff.some(id => String(id) === targetId)) {
+        item.assignedStaff.push(item.requestedStaff);
+      }
+    }
+    await item.save();
+    await AuditLog.create({
+      user: req.user._id,
+      action: 'UPDATE',
+      resource: 'support-request',
+      details: { interviewId: item._id, candidate: item.candidateName, decision, requestedStaff: item.requestedStaff },
+      ip: req.ip,
+    });
+    if (decision === 'Accepted') {
+      await syncSupportNotifications(item);
+      void processSupportNotifications().catch(error => console.error('Support notifications:', error.message));
+    }
+    await item.populate('assignedStaff','name email phone');
+    await item.populate('requestedStaff','name email phone');
+    res.json(item);
+  } catch (e) { next(e); }
+});
+
 router.get('/:id',permit('interviews'), async (req, res, next) => {
   try {
     if (/^sheet-\d+$/.test(req.params.id)) {
@@ -159,12 +303,19 @@ router.get('/:id',permit('interviews'), async (req, res, next) => {
       return item ? res.json(item) : res.status(404).json({message:'Interview not found'});
     }
     if (!/^[a-f0-9]{24}$/i.test(req.params.id)) return res.status(400).json({message:'Invalid interview'});
-    const item = await Interview.findById(req.params.id).populate('owner','name email').populate('assignedStaff','name email phone'); if (!item || (req.user.role==='user' && String(item.owner._id)!==String(req.user._id))) return res.status(404).json({message:'Interview not found'}); res.json(item); } catch(e){next(e);}
+    const item = await Interview.findOne({ _id: req.params.id, deleted: { $ne: true } }).populate('owner','name email').populate('assignedStaff','name email phone').populate('requestedStaff','name email phone'); if (!item || (req.user.role==='user' && String(item.owner._id)!==String(req.user._id))) return res.status(404).json({message:'Interview not found'}); res.json(item); } catch(e){next(e);}
 });
 
 router.post('/',permit('createInterview'), fields, async (req, res, next) => {
   try {
-    const body = { ...req.body, owner:req.user._id, rounds: JSON.parse(req.body.rounds || '[]') };
+    let rounds = [];
+    try {
+      rounds = JSON.parse(req.body.rounds || '[]');
+    } catch {
+      return res.status(400).json({ message: 'Invalid rounds JSON array' });
+    }
+    if (!Array.isArray(rounds)) return res.status(400).json({ message: 'rounds must be an array' });
+    const body = { ...req.body, owner:req.user._id, rounds };
     // Candidate accounts always submit against their verified registration profile.
     if (req.user.role === 'user') {
       body.candidateName = req.user.name;
@@ -173,33 +324,76 @@ router.post('/',permit('createInterview'), fields, async (req, res, next) => {
     }
     delete body.questions;
     delete body.sheetQuestions;
+    if (body.requestedStaff && /^[a-f0-9]{24}$/i.test(String(body.requestedStaff))) {
+      const targetStaff = await User.findOne({ _id: body.requestedStaff, role: 'staff', active: true }).select('_id').lean();
+      if (targetStaff) {
+        body.requestedStaff = targetStaff._id;
+        body.supportRequestStatus = 'Pending';
+      } else {
+        delete body.requestedStaff;
+        body.supportRequestStatus = 'None';
+      }
+    } else {
+      delete body.requestedStaff;
+      body.supportRequestStatus = 'None';
+    }
     if (req.files?.resume) body.resume = { name:req.files.resume[0].originalname,path:req.files.resume[0].filename,mimetype:req.files.resume[0].mimetype };
     if (req.files?.introduction) body.introduction = { name:req.files.introduction[0].originalname,path:req.files.introduction[0].filename,mimetype:req.files.introduction[0].mimetype };
     if (req.user.role === 'staff') {
       const request = await submitStaffBooking(body, req.user._id);
       return res.status(201).json({request, pendingApproval: true, message: 'Request sent to admin. Your slot is not booked until approved.'});
     }
+    body.source = 'app';
+    body.syncKey = buildInterviewSyncKey(body);
     const item = await Interview.create(body);
     let sheetSync;
+    let warning;
     try {
-      sheetSync=await appendInterviewToSheet(item);
+      sheetSync = await appendInterviewToSheet(item);
+      if (sheetSync && !sheetSync.skipped) {
+        const sheetRow = parseSheetRowNumber(sheetSync.updatedRange);
+        await Interview.updateOne(
+          { _id: item._id },
+          { $set: { sheetSyncedAt: new Date(), ...(sheetRow ? { sheetRow } : {}) } },
+        );
+      }
     } catch (error) {
-      error.status=error.status||502;
-      error.message=`Interview was saved, but Google Sheet sync failed: ${error.message}`;
-      throw error;
+      sheetSync = { synced: false, error: error.message };
+      warning = `Interview was saved, but Google Sheet sync failed: ${error.message}`;
     }
     await AuditLog.create({user:req.user._id,action:'CREATE',details:{interviewId:item._id,candidate:item.candidateName,googleSheet:sheetSync},ip:req.ip});
-    res.status(201).json({...item.toObject(),sheetSync});
+    res.status(201).json({...item.toObject(), sheetSync, ...(warning ? { warning } : {})});
   } catch(e){next(e);}
 });
 
 router.put('/:id', allow('admin','user'), async (req, res, next) => {
   try {
     const existing=await Interview.findById(req.params.id);
-    if(!existing||(req.user.role==='user'&&String(existing.owner)!==String(req.user._id)))return res.status(404).json({message:'Interview not found'});
-    const allowed=['interviewDate','interviewTime','technology','companyName','hrName','hrEmail','hrMobile','rounds','status','selectedCompanyName','remarks'];
-    if(req.user.role==='admin')allowed.push('assignedStaff');
+    if(!existing||existing.deleted||(req.user.role==='user'&&String(existing.owner)!==String(req.user._id)))return res.status(404).json({message:'Interview not found'});
+    // SEC-06: Only admins can mutate workflow status, selectedCompanyName, or assignedStaff via PUT.
+    // Candidates use PATCH /:id/placement to toggle Selected <-> Placed.
+    const allowed=['interviewDate','interviewTime','technology','companyName','hrName','hrEmail','hrMobile','rounds','remarks','requestedStaff'];
+    if(req.user.role==='admin')allowed.push('status','selectedCompanyName','assignedStaff');
     const updates=Object.fromEntries(Object.entries(req.body).filter(([key])=>allowed.includes(key)));
+    if ('requestedStaff' in updates) {
+      if (updates.requestedStaff && /^[a-f0-9]{24}$/i.test(String(updates.requestedStaff))) {
+        const targetStaff = await User.findOne({ _id: updates.requestedStaff, role: 'staff', active: true }).select('_id').lean();
+        if (!targetStaff) return res.status(400).json({ message: 'Selected support staff is not available.' });
+        if (String(existing.requestedStaff || '') !== String(targetStaff._id)) {
+          updates.supportRequestStatus = 'Pending';
+        }
+        updates.requestedStaff = targetStaff._id;
+      } else {
+        updates.requestedStaff = null;
+        updates.supportRequestStatus = 'None';
+      }
+    }
+    if (Array.isArray(updates.assignedStaff) && (updates.requestedStaff || existing.requestedStaff)) {
+      const reqId = String(updates.requestedStaff || existing.requestedStaff);
+      if (updates.assignedStaff.some(id => String(id) === reqId)) {
+        updates.supportRequestStatus = 'Accepted';
+      }
+    }
     if(req.user.role==='user'){
       // Candidate identity and ownership can never be changed from an interview update.
       updates.candidateName=req.user.name;updates.candidateEmail=req.user.email;updates.candidateMobile=req.user.phone;
@@ -214,5 +408,5 @@ router.put('/:id', allow('admin','user'), async (req, res, next) => {
     await AuditLog.create({user:req.user._id,action:'UPDATE',details:{interviewId:item._id,candidate:item.candidateName,status:item.status,fields:Object.keys(updates)},ip:req.ip});res.json(item);
   } catch(e){next(e);}
 });
-router.delete('/:id', allow('admin'), async (req,res,next)=>{try{const item=await Interview.findByIdAndDelete(req.params.id);if(!item)return res.status(404).json({message:'Interview not found'});await AuditLog.create({user:req.user._id,action:'DELETE',details:{interviewId:item._id,candidate:item.candidateName},ip:req.ip});res.status(204).end();}catch(e){next(e);}});
+router.delete('/:id', allow('admin'), async (req,res,next)=>{try{const item=await Interview.findOneAndUpdate({_id:req.params.id,deleted:{$ne:true}},{$set:{deleted:true,deletedAt:new Date(),deletedBy:req.user._id}},{new:true});if(!item)return res.status(404).json({message:'Interview not found'});await AuditLog.create({user:req.user._id,action:'DELETE',details:{interviewId:item._id,candidate:item.candidateName,softDelete:true,keptInSheet:true},ip:req.ip});res.status(204).end();}catch(e){next(e);}});
 export default router;
