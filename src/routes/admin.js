@@ -9,17 +9,23 @@ import Interview from '../models/Interview.js';
 import { auth, allow } from '../middleware/auth.js';
 import { escapeSearchRegex } from '../middleware/security.js';
 
+const IST_DAY_FMT=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Kolkata',year:'numeric',month:'2-digit',day:'2-digit'});
+const istDayKey=(date=new Date())=>IST_DAY_FMT.format(date);
+const istStart=(dayKey)=>new Date(`${dayKey}T00:00:00.000+05:30`);
+const istEnd=(dayKey)=>new Date(`${dayKey}T23:59:59.999+05:30`);
+
 const router=express.Router(); router.use(auth,allow('admin'));
 router.get('/analytics',async(req,res,next)=>{try{
   const match={deleted:{$ne:true}};
   if(req.query.from||req.query.to){
     match.interviewDate={};
-    if(req.query.from){const s=String(req.query.from);match.interviewDate.$gte=new Date(/^\d{4}-\d{2}-\d{2}$/.test(s)?s+'T00:00:00':s);}
-    if(req.query.to){const s=String(req.query.to);const end=new Date(/^\d{4}-\d{2}-\d{2}$/.test(s)?s+'T23:59:59.999':s);if(!/^\d{4}-\d{2}-\d{2}$/.test(s))end.setHours(23,59,59,999);match.interviewDate.$lte=end;}
+    if(req.query.from){const s=String(req.query.from);match.interviewDate.$gte=/^\d{4}-\d{2}-\d{2}$/.test(s)?istStart(s):new Date(s);}
+    if(req.query.to){const s=String(req.query.to);const end=/^\d{4}-\d{2}-\d{2}$/.test(s)?istEnd(s):new Date(s);if(!/^\d{4}-\d{2}-\d{2}$/.test(s))end.setHours(23,59,59,999);match.interviewDate.$lte=end;}
   }
-  const todayStart=new Date();todayStart.setHours(0,0,0,0);const todayEnd=new Date(todayStart);todayEnd.setHours(23,59,59,999);
-  const weekStart=new Date(todayStart);weekStart.setDate(weekStart.getDate()-6);
-  const monthStart=new Date(todayStart);monthStart.setDate(monthStart.getDate()-29);
+  const todayKey=istDayKey();
+  const todayStart=istStart(todayKey),todayEnd=istEnd(todayKey);
+  const weekStart=new Date(todayStart.getTime()-6*86400000);
+  const monthStart=new Date(todayStart.getTime()-29*86400000);
   const group=field=>Interview.aggregate([{$match:match},{$group:{_id:`$${field}`,count:{$sum:1}}},{$sort:{count:-1}},{$limit:10}]);
   const trendMatch={...match,interviewDate:match.interviewDate?{...match.interviewDate,$type:'date'}:{$type:'date',$gte:new Date('2020-01-01')}};
   const [total,status,technology,company,trend,today,workloadItems,allAssignedItems,registered,placedCandidates,activeStaff,staffUsers,upcoming,unassigned]=await Promise.all([

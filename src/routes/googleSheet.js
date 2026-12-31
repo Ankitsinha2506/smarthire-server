@@ -21,26 +21,22 @@ import {
   parseInterviewDate as parseDate,
   sheetDate,
 } from "../utils/interviewDate.js";
+const IST_DAY_FMT = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "Asia/Kolkata",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+});
+const istDayKey = (date) => (date instanceof Date && !Number.isNaN(date.getTime()) ? IST_DAY_FMT.format(date) : "");
 function isToday(value) {
-  const date = parseDate(value),
-    now = new Date();
-  return (
-    date &&
-    date.getFullYear() === now.getFullYear() &&
-    date.getMonth() === now.getMonth() &&
-    date.getDate() === now.getDate()
-  );
+  const date = parseDate(value);
+  return Boolean(date && istDayKey(date) === istDayKey(new Date()));
 }
 function isTomorrow(value) {
-  const date = parseDate(value),
-    tomorrow = new Date();
-  tomorrow.setDate(tomorrow.getDate() + 1);
-  return (
-    date &&
-    date.getFullYear() === tomorrow.getFullYear() &&
-    date.getMonth() === tomorrow.getMonth() &&
-    date.getDate() === tomorrow.getDate()
-  );
+  const date = parseDate(value);
+  if (!date) return false;
+  const tomorrow = new Date(Date.now() + 86400000);
+  return istDayKey(date) === istDayKey(tomorrow);
 }
 const credentialPath = fileURLToPath(
   new URL("../config/google-service-account.json", import.meta.url),
