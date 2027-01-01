@@ -3,6 +3,7 @@ import User from '../models/User.js';
 import SheetInterview from '../models/QuestionSheetInterview.js';
 import GoogleSheetAssignment from '../models/GoogleSheetAssignment.js';
 import { readSheet } from '../routes/googleSheet.js';
+import { invalidateAnalyticsCache } from '../routes/admin.js';
 import { sheetRevision } from './sheetEdits.js';
 import { parseInterviewDate } from '../utils/interviewDate.js';
 
@@ -319,6 +320,9 @@ export async function syncInterviewsFromSheet() {
       await Interview.collection.bulkWrite(allOps.slice(offset, offset + 500), { ordered: false });
     }
 
+    if (inserted || backfilled || legacyMergeOps.length) {
+      invalidateAnalyticsCache();
+    }
     return { inserted, backfilled, existing, invalid, mergedMetadata: legacyMergeOps.length };
   } finally {
     syncRunning = false;

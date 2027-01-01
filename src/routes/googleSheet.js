@@ -104,13 +104,34 @@ function localDateKey(value) {
   if (!date || Number.isNaN(date.getTime())) return "";
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
 }
+const SHEET_CACHE_TTL_MS = Math.max(0, Number(process.env.GOOGLE_SHEET_CACHE_TTL_MS ?? 60000));
 let pendingRead;
-export function readSheet() {
-  // Share concurrent reads only; subsequent requests still receive fresh Sheet data.
-  if (!pendingRead)
-    pendingRead = fetchSheet().finally(() => {
-      pendingRead = null;
-    });
+let cachedSheet = null;
+let cachedSheetAt = 0;
+const normalizedBaseCache = new Map();
+
+export function invalidateSheetCache() {
+  cachedSheet = null;
+  cachedSheetAt = 0;
+  pendingRead = undefined;
+  normalizedBaseCache.clear();
+}
+
+export function readSheet({ force = false } = {}) {
+  if (!force && cachedSheet && Date.now() - cachedSheetAt < SHEET_CACHE_TTL_MS) {
+    return Promise.resolve(cachedSheet);
+  }
+  if (!pendingRead) {
+    pendingRead = fetchSheet()
+      .then((data) => {
+        cachedSheet = data;
+        cachedSheetAt = Date.now();
+        return data;
+      })
+      .finally(() => {
+        pendingRead = null;
+      });
+  }
   return pendingRead;
 }
 async function fetchSheet() {
@@ -226,6 +247,7 @@ export async function appendInterviewToSheet(item) {
       values: [headers.map((header) => headerValue(header, item))],
     },
   });
+  invalidateSheetCache();
   return {
     updatedRange: result.data.updates?.updatedRange,
     updatedRows: result.data.updates?.updatedRows || 1,
@@ -237,113 +259,119 @@ export async function getNormalizedSheetItems(
   query = {},
   forQuestionSync = false,
 ) {
-  const { spreadsheetId, tab, rows } = await readSheet(),
-    scope =
-      user.role === "admin"
-        ? "all"
-        : user.permissions?.googleSheetScope || "today";
-  const assignments = await GoogleSheetAssignment.find({
-    spreadsheetId,
-    sheetRow: { $in: rows.map((row) => row.__row) },
-  })
-    .populate("assignedStaff", "name email phone")
-    .lean();
-  const assignmentByRow = new Map(
-    assignments.map((item) => [item.sheetRow, item.assignedStaff || []]),
-  );
-  let items = rows
-    .map((row) => ({
-      ...(forQuestionSync
-        ? {
-            timestamp: pick(row, "Timestamp"),
-            sheetQuestions: pick(
-              row,
-              "Questions",
-              "Interview Questions",
-              "Questions Asked",
-            ),
-          }
-        : {}),
-      _id: `sheet-${row.__row}`,
-      revision: sheetRevision(row),
-      source: "google-sheet",
-      sheetRow: row.__row,
-      candidateName: pick(row, "Candidate Name"),
-      candidateEmail: pick(row, "Candidate Email ID", "Candidate Email"),
-      candidateMobile: pick(
-        row,
-        "Candidate Mobile No.",
-        "Candidate Mobile No",
-        "Candidate Mobile",
-      ),
-      interviewDate: normalizedDate(pick(row, "Interview Date")),
-      interviewDateKey: localDateKey(
-        normalizedDate(pick(row, "Interview Date")),
-      ),
-      interviewTime: pick(row, "Interview Time"),
-      technology: pick(row, "Technology"),
-      companyName: pick(row, "Company Name"),
-      hrName: pick(row, "HR Name", "HR Name "),
-      hrEmail: pick(row, "HR Email"),
-      hrMobile: pick(row, "HR Mobile No", "HR Mobile No.", "HR Mobile"),
-      rounds: [pick(row, "No. of Rounds", "Interview Round")].filter(Boolean),
-      status: pick(row, "Interview Status", "Status") || "Scheduled",
-      selectedCompanyName: pick(row, "Selected Company Name"),
-      remarks: pick(row, "Remarks"),
-      resumeUrl: pick(row, "Upload your Resume"),
-      introductionUrl: pick(row, "Candidate Introduction"),
-      assignedStaff: assignmentByRow.get(row.__row) || [],
-    }))
-    .filter((item) => item.candidateName);
-  // Application submissions live in MongoDB and are also copied to Sheets. Keep
-  // them from appearing twice in the combined interview list and Excel export.
-  const emails = [
-    ...new Set(
-      items
-        .map((item) => clean(item.candidateEmail).toLowerCase())
-        .filter(Boolean),
-    ),
-  ];
-  const mirroredQuestions = new Map();
-  if (emails.length) {
-    const databaseItems = await Interview.find({
-      candidateEmail: { $in: emails },
+  const scope =
+    user.role === "admin"
+      ? "all"
+      : user.permissions?.googleSheetScope || "today";
+  const cacheKey = `${scope}|${forQuestionSync ? "q" : "n"}`;
+  let baseEntry = normalizedBaseCache.get(cacheKey);
+  if (!baseEntry || Date.now() - baseEntry.at >= SHEET_CACHE_TTL_MS) {
+    const { spreadsheetId, tab, rows } = await readSheet();
+    const assignments = await GoogleSheetAssignment.find({
+      spreadsheetId,
+      sheetRow: { $in: rows.map((row) => row.__row) },
     })
-      .select("candidateEmail interviewDate interviewTime companyName syncKey sheetRevision")
+      .populate("assignedStaff", "name email phone")
       .lean();
-    const duplicateKey = (item) =>
-      [
-        clean(item.candidateEmail).toLowerCase(),
-        localDateKey(item.interviewDate),
-        normalizedTime(item.interviewTime || "00:00"),
-        clean(item.companyName || "Not specified").toLowerCase(),
-      ].join("|");
-    const databaseKeys = new Set(databaseItems.map(duplicateKey));
-    const databaseSyncKeys = new Set(databaseItems.map((d) => d.syncKey).filter(Boolean));
-    const databaseRevisions = new Set(databaseItems.map((d) => d.sheetRevision).filter(Boolean));
-    if (forQuestionSync) {
-      const byKey = new Map();
-      for (const record of databaseItems) {
-        const key = duplicateKey(record);
-        byKey.set(key, byKey.has(key) ? null : String(record._id));
+    const assignmentByRow = new Map(
+      assignments.map((item) => [item.sheetRow, item.assignedStaff || []]),
+    );
+    let baseItems = rows
+      .map((row) => ({
+        ...(forQuestionSync
+          ? {
+              timestamp: pick(row, "Timestamp"),
+              sheetQuestions: pick(
+                row,
+                "Questions",
+                "Interview Questions",
+                "Questions Asked",
+              ),
+            }
+          : {}),
+        _id: `sheet-${row.__row}`,
+        revision: sheetRevision(row),
+        source: "google-sheet",
+        sheetRow: row.__row,
+        candidateName: pick(row, "Candidate Name"),
+        candidateEmail: pick(row, "Candidate Email ID", "Candidate Email"),
+        candidateMobile: pick(
+          row,
+          "Candidate Mobile No.",
+          "Candidate Mobile No",
+          "Candidate Mobile",
+        ),
+        interviewDate: normalizedDate(pick(row, "Interview Date")),
+        interviewDateKey: localDateKey(
+          normalizedDate(pick(row, "Interview Date")),
+        ),
+        interviewTime: pick(row, "Interview Time"),
+        technology: pick(row, "Technology"),
+        companyName: pick(row, "Company Name"),
+        hrName: pick(row, "HR Name", "HR Name "),
+        hrEmail: pick(row, "HR Email"),
+        hrMobile: pick(row, "HR Mobile No", "HR Mobile No.", "HR Mobile"),
+        rounds: [pick(row, "No. of Rounds", "Interview Round")].filter(Boolean),
+        status: pick(row, "Interview Status", "Status") || "Scheduled",
+        selectedCompanyName: pick(row, "Selected Company Name"),
+        remarks: pick(row, "Remarks"),
+        resumeUrl: pick(row, "Upload your Resume"),
+        introductionUrl: pick(row, "Candidate Introduction"),
+        assignedStaff: assignmentByRow.get(row.__row) || [],
+      }))
+      .filter((item) => item.candidateName);
+    const emails = [
+      ...new Set(
+        baseItems
+          .map((item) => clean(item.candidateEmail).toLowerCase())
+          .filter(Boolean),
+      ),
+    ];
+    const mirroredQuestions = new Map();
+    if (emails.length) {
+      const databaseItems = await Interview.find({
+        candidateEmail: { $in: emails },
+      })
+        .select("candidateEmail interviewDate interviewTime companyName syncKey sheetRevision")
+        .lean();
+      const duplicateKey = (item) =>
+        [
+          clean(item.candidateEmail).toLowerCase(),
+          localDateKey(item.interviewDate),
+          normalizedTime(item.interviewTime || "00:00"),
+          clean(item.companyName || "Not specified").toLowerCase(),
+        ].join("|");
+      const databaseKeys = new Set(databaseItems.map(duplicateKey));
+      const databaseSyncKeys = new Set(databaseItems.map((d) => d.syncKey).filter(Boolean));
+      const databaseRevisions = new Set(databaseItems.map((d) => d.sheetRevision).filter(Boolean));
+      if (forQuestionSync) {
+        const byKey = new Map();
+        for (const record of databaseItems) {
+          const key = duplicateKey(record);
+          byKey.set(key, byKey.has(key) ? null : String(record._id));
+        }
+        for (const item of baseItems) {
+          const id = byKey.get(duplicateKey(item));
+          if (!id || !item.sheetQuestions) continue;
+          const questions = mirroredQuestions.get(id) || new Set();
+          for (const line of item.sheetQuestions.split(/\r?\n/))
+            if (line.trim()) questions.add(line.trim());
+          mirroredQuestions.set(id, questions);
+        }
       }
-      for (const item of items) {
-        const id = byKey.get(duplicateKey(item));
-        if (!id || !item.sheetQuestions) continue;
-        const questions = mirroredQuestions.get(id) || new Set();
-        for (const line of item.sheetQuestions.split(/\r?\n/))
-          if (line.trim()) questions.add(line.trim());
-        mirroredQuestions.set(id, questions);
-      }
+      baseItems = baseItems.filter((item) => {
+        const key = duplicateKey(item);
+        if (databaseKeys.has(key)) return false;
+        if (databaseSyncKeys.has(key)) return false;
+        if (item.revision && databaseRevisions.has(item.revision)) return false;
+        return true;
+      });
     }
-    items = items.filter((item) => {
-      const key = duplicateKey(item);
-      if (databaseKeys.has(key)) return false;
-      if (databaseSyncKeys.has(key)) return false;
-      if (item.revision && databaseRevisions.has(item.revision)) return false;
-      return true;
-    });
+    baseEntry = { at: Date.now(), items: baseItems, spreadsheetId, tab, mirroredQuestions };
+    normalizedBaseCache.set(cacheKey, baseEntry);
   }
+  const { spreadsheetId, tab, mirroredQuestions } = baseEntry;
+  let items = baseEntry.items;
   if (scope === "today")
     items = items.filter((item) =>
       query.upcoming === "tomorrow"
@@ -434,7 +462,7 @@ router.delete("/:row", allow("admin"), async (req, res, next) => {
         candidate: pick(row, "Candidate Name"),
       },
     });
-    pendingRead = undefined;
+    invalidateSheetCache();
     res.sendStatus(204);
   } catch (error) {
     next(error);
@@ -454,7 +482,7 @@ router.patch("/:row", allow("admin"), async (req, res, next) => {
           auth: await sheetAuth(),
         });
         await sheets.spreadsheets.values.batchUpdate(payload);
-        pendingRead = undefined;
+        invalidateSheetCache();
       },
       audit: (details) =>
         AuditLog.create({

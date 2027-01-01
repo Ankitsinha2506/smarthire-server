@@ -14,8 +14,16 @@ const istDayKey=(date=new Date())=>IST_DAY_FMT.format(date);
 const istStart=(dayKey)=>new Date(`${dayKey}T00:00:00.000+05:30`);
 const istEnd=(dayKey)=>new Date(`${dayKey}T23:59:59.999+05:30`);
 
+const ANALYTICS_CACHE_TTL_MS=Math.max(0,Number(process.env.ANALYTICS_CACHE_TTL_MS??30000));
+const ANALYTICS_CACHE_MAX=25;
+const analyticsCache=new Map();
+export function invalidateAnalyticsCache(){analyticsCache.clear();}
+
 const router=express.Router(); router.use(auth,allow('admin'));
 router.get('/analytics',async(req,res,next)=>{try{
+  const cacheKey=`${istDayKey()}|${req.query.from||''}|${req.query.to||''}`;
+  const cached=analyticsCache.get(cacheKey);
+  if(cached&&Date.now()-cached.at<ANALYTICS_CACHE_TTL_MS)return res.json(cached.payload);
   const match={deleted:{$ne:true}};
   if(req.query.from||req.query.to){
     match.interviewDate={};
@@ -51,7 +59,10 @@ router.get('/analytics',async(req,res,next)=>{try{
   }).sort((a,b)=>b.count-a.count);
   const busiestTechnology=technology[0]?{name:technology[0]._id,count:technology[0].count}:null,busiestCompany=company[0]?{name:company[0]._id,count:company[0].count}:null;
   const placementRate=registered?Math.round(placedCandidates/registered*100):0;
-  res.json({kpis:{total,today:today.length,upcoming,unassigned,registered,placedCandidates,placementRate,activeStaff,inProgress,selected,placed,rejected,conversion:total?Math.round(selected/total*100):0},status,technology,company,trend,today,staffWorkload,insights:{busiestTechnology,busiestCompany,averagePerCandidate:registered?Number((total/registered).toFixed(1)):0}});
+  const payload={kpis:{total,today:today.length,upcoming,unassigned,registered,placedCandidates,placementRate,activeStaff,inProgress,selected,placed,rejected,conversion:total?Math.round(selected/total*100):0},status,technology,company,trend,today,staffWorkload,insights:{busiestTechnology,busiestCompany,averagePerCandidate:registered?Number((total/registered).toFixed(1)):0}};
+  if(analyticsCache.size>=ANALYTICS_CACHE_MAX)analyticsCache.delete(analyticsCache.keys().next().value);
+  analyticsCache.set(cacheKey,{at:Date.now(),payload});
+  res.json(payload);
 }catch(e){next(e);}});
 router.get('/candidate-summary',async(_,res,next)=>{try{
   const candidates=await User.aggregate([
@@ -64,7 +75,7 @@ router.get('/candidate-summary',async(_,res,next)=>{try{
 }catch(e){next(e);}});
 router.get('/users',async(req,res,next)=>{try{res.json(await User.find(req.query.internal==='true'?{role:{$in:['admin','staff']}}:{}).select('-password').sort({createdAt:-1}).lean());}catch(e){next(e);}});
 router.post('/staff',async(req,res,next)=>{try{res.status(201).json(await createStaff(req.body));}catch(e){e.code===11000?res.status(409).json({message:'Email already exists'}):next(e);}});
-router.patch('/users/:id',async(req,res,next)=>{try{const target=await User.findById(req.params.id);if(!target)return res.status(404).json({message:'User not found'});if(String(target._id)===String(req.user._id)&&req.body.active===false)return res.status(400).json({message:'You cannot deactivate your own admin account.'});if(typeof req.body.active==='boolean')target.active=req.body.active;let placementChanged=false;if(target.role==='user'&&typeof req.body.placed==='boolean'&&Boolean(target.placed)!==req.body.placed){target.placed=req.body.placed;target.placedAt=req.body.placed?new Date():undefined;placementChanged=true;}if(target.role!=='admin' && typeof req.body.permissions?.questions==='boolean')target.permissions.questions=req.body.permissions.questions;if(target.role==='staff'&&req.body.permissions){for(const key of ['dashboard','interviews','createInterview','exportInterviews','selfAssign','googleSheet'])if(typeof req.body.permissions[key]==='boolean')target.permissions[key]=req.body.permissions[key];if(['today','all'].includes(req.body.permissions.googleSheetScope))target.permissions.googleSheetScope=req.body.permissions.googleSheetScope;}await target.save();if(placementChanged){await AuditLog.create({user:req.user._id,action:'UPDATE',resource:'placement',details:{candidateId:target._id,candidateName:target.name,placed:target.placed},ip:req.ip});}const user=target.toObject();delete user.password;res.json(user);}catch(e){next(e);}});
+router.patch('/users/:id',async(req,res,next)=>{try{const target=await User.findById(req.params.id);if(!target)return res.status(404).json({message:'User not found'});if(String(target._id)===String(req.user._id)&&req.body.active===false)return res.status(400).json({message:'You cannot deactivate your own admin account.'});if(typeof req.body.active==='boolean')target.active=req.body.active;let placementChanged=false;if(target.role==='user'&&typeof req.body.placed==='boolean'&&Boolean(target.placed)!==req.body.placed){target.placed=req.body.placed;target.placedAt=req.body.placed?new Date():undefined;placementChanged=true;}if(target.role!=='admin' && typeof req.body.permissions?.questions==='boolean')target.permissions.questions=req.body.permissions.questions;if(target.role==='staff'&&req.body.permissions){for(const key of ['dashboard','interviews','createInterview','exportInterviews','selfAssign','googleSheet'])if(typeof req.body.permissions[key]==='boolean')target.permissions[key]=req.body.permissions[key];if(['today','all'].includes(req.body.permissions.googleSheetScope))target.permissions.googleSheetScope=req.body.permissions.googleSheetScope;}await target.save();invalidateAnalyticsCache();if(placementChanged){await AuditLog.create({user:req.user._id,action:'UPDATE',resource:'placement',details:{candidateId:target._id,candidateName:target.name,placed:target.placed},ip:req.ip});}const user=target.toObject();delete user.password;res.json(user);}catch(e){next(e);}});
 router.delete('/candidates/:id',async(req,res,next)=>{
   try {res.json(await deleteCandidate({id:req.params.id,adminId:req.user._id,ip:req.ip}))}
   catch(error){next(error)}

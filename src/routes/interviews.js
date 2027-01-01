@@ -16,6 +16,7 @@ import { auth, allow, permit } from '../middleware/auth.js';
 import { escapeSearchRegex } from '../middleware/security.js';
 import { appendInterviewToSheet, getNormalizedSheetItems } from './googleSheet.js';
 import { buildInterviewSyncKey, parseSheetRowNumber, syncInterviewsFromSheet } from '../services/interviewSheetSync.js';
+import { invalidateAnalyticsCache } from './admin.js';
 
 const router = express.Router();
 const ALLOWED_UPLOAD_EXT = {
@@ -47,8 +48,20 @@ function queryFrom(req) {
   if (req.query.technology) q.technology = req.query.technology;
   if (req.query.from || req.query.to) {
     q.interviewDate = {};
-    if (req.query.from) q.interviewDate.$gte = new Date(req.query.from);
-    if (req.query.to) { const d = new Date(req.query.to); d.setHours(23,59,59,999); q.interviewDate.$lte = d; }
+    if (req.query.from) {
+      const s = String(req.query.from);
+      q.interviewDate.$gte = /^\d{4}-\d{2}-\d{2}$/.test(s) ? new Date(`${s}T00:00:00.000+05:30`) : new Date(s);
+    }
+    if (req.query.to) {
+      const s = String(req.query.to);
+      if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+        q.interviewDate.$lte = new Date(`${s}T23:59:59.999+05:30`);
+      } else {
+        const d = new Date(s);
+        d.setHours(23, 59, 59, 999);
+        q.interviewDate.$lte = d;
+      }
+    }
   }
   if (req.query.search) {
     const safeSearch = escapeSearchRegex(req.query.search);
@@ -108,6 +121,19 @@ router.get('/',permit('interviews'), async (req, res, next) => {
     const {page, limit} = pagination(req.query);
     const query = queryFrom(req);
     const includeSheet = req.query.includeSheet === 'true' && (req.user.role === 'admin' || (req.user.role === 'staff' && req.user.permissions?.googleSheet !== false));
+    if (!includeSheet) {
+      const total = await Interview.countDocuments(query);
+      const {offset, ...meta} = pageMeta(total, page, limit);
+      const items = await Interview.find(query)
+        .sort({interviewDate: -1, interviewTime: 1, _id: -1})
+        .skip(offset)
+        .limit(limit)
+        .populate('owner','name email')
+        .populate('assignedStaff','name email phone')
+        .populate('requestedStaff','name email phone')
+        .lean();
+      return res.json({...meta, items});
+    }
     const [databaseSlots, sheet] = await Promise.all([
       Interview.find(query).select('interviewDate interviewTime').lean(),
       includeSheet ? getNormalizedSheetItems(req.user, req.query) : Promise.resolve({items: []})
@@ -211,13 +237,14 @@ router.post('/import',allow('admin'),spreadsheet,async(req,res,next)=>{try{
     }catch(e){errors.push({row:index+2,message:e.message});}
   }
   await AuditLog.create({user:req.user._id,action:'IMPORT',details:{file:req.file.originalname,rowCount:imported,errorCount:errors.length},ip:req.ip});
+  invalidateAnalyticsCache();
   res.status(201).json({imported,failed:errors.length,errors:errors.slice(0,20)});
 }catch(e){next(e);}});
 
 router.patch('/:id/placement',allow('user'),async(req,res,next)=>{try{
   const item=await Interview.findOne({_id:req.params.id,owner:req.user._id,deleted:{$ne:true},status:{$in:['Selected','Placed']}});
   if(!item)return res.status(404).json({message:'Only your selected interview can be marked as placed'});
-  item.status=req.body.placed===false?'Selected':'Placed';item.placedAt=req.body.placed===false?undefined:new Date();await item.save();
+  item.status=req.body.placed===false?'Selected':'Placed';item.placedAt=req.body.placed===false?undefined:new Date();await item.save();invalidateAnalyticsCache();
   await AuditLog.create({user:req.user._id,action:'UPDATE',details:{interviewId:item._id,candidate:item.candidateName,status:item.status},ip:req.ip});res.json(item);
 }catch(e){next(e);}});
 
@@ -228,6 +255,7 @@ router.patch('/:id/staff-self',allow('staff'),permit('selfAssign'),async(req,res
   if(req.body.assigned===false&&assigned)item.assignedStaff=item.assignedStaff.filter(id=>String(id)!==staffId);
   if(req.body.assigned!==false&&!assigned)item.assignedStaff.push(req.user._id);
   await item.save();
+  invalidateAnalyticsCache();
   await AuditLog.create({user:req.user._id,action:'UPDATE',details:{interviewId:item._id,candidate:item.candidateName,fields:['assignedStaff'],staffSelfAssigned:req.body.assigned!==false},ip:req.ip});
   await syncSupportNotifications(item);
   void processSupportNotifications().catch(error => console.error('Support notifications:', error.message));
@@ -277,6 +305,7 @@ router.patch('/:id/support-request', allow('admin','staff'), async (req, res, ne
       }
     }
     await item.save();
+    invalidateAnalyticsCache();
     await AuditLog.create({
       user: req.user._id,
       action: 'UPDATE',
@@ -346,6 +375,7 @@ router.post('/',permit('createInterview'), fields, async (req, res, next) => {
     body.source = 'app';
     body.syncKey = buildInterviewSyncKey(body);
     const item = await Interview.create(body);
+    invalidateAnalyticsCache();
     let sheetSync;
     let warning;
     try {
@@ -401,6 +431,7 @@ router.put('/:id', allow('admin','user'), async (req, res, next) => {
     if(updates.status==='Placed'&&existing.status!=='Placed')updates.placedAt=new Date();
     if(updates.status&&updates.status!=='Placed')updates.placedAt=undefined;
     const item=await Interview.findByIdAndUpdate(req.params.id,{$set:updates},{new:true,runValidators:true});
+    invalidateAnalyticsCache();
     if(['assignedStaff','interviewDate','interviewTime','status','companyName','technology'].some(key => key in updates)) {
       await syncSupportNotifications(item);
       void processSupportNotifications().catch(error => console.error('Support notifications:', error.message));
@@ -408,5 +439,5 @@ router.put('/:id', allow('admin','user'), async (req, res, next) => {
     await AuditLog.create({user:req.user._id,action:'UPDATE',details:{interviewId:item._id,candidate:item.candidateName,status:item.status,fields:Object.keys(updates)},ip:req.ip});res.json(item);
   } catch(e){next(e);}
 });
-router.delete('/:id', allow('admin'), async (req,res,next)=>{try{const item=await Interview.findOneAndUpdate({_id:req.params.id,deleted:{$ne:true}},{$set:{deleted:true,deletedAt:new Date(),deletedBy:req.user._id}},{new:true});if(!item)return res.status(404).json({message:'Interview not found'});await AuditLog.create({user:req.user._id,action:'DELETE',details:{interviewId:item._id,candidate:item.candidateName,softDelete:true,keptInSheet:true},ip:req.ip});res.status(204).end();}catch(e){next(e);}});
+router.delete('/:id', allow('admin'), async (req,res,next)=>{try{const item=await Interview.findOneAndUpdate({_id:req.params.id,deleted:{$ne:true}},{$set:{deleted:true,deletedAt:new Date(),deletedBy:req.user._id}},{new:true});if(!item)return res.status(404).json({message:'Interview not found'});invalidateAnalyticsCache();await AuditLog.create({user:req.user._id,action:'DELETE',details:{interviewId:item._id,candidate:item.candidateName,softDelete:true,keptInSheet:true},ip:req.ip});res.status(204).end();}catch(e){next(e);}});
 export default router;

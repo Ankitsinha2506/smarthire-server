@@ -37,10 +37,16 @@ async function refresh(user, source, items, scope) {
   throw Object.assign(new Error('Notifications are busy. Please retry.'), {status: 409});
 }
 
+const NOTIF_CACHE_TTL_MS = 30000;
+const notifCache = new Map();
+
 router.get('/', async (req, res, next) => {
   try {
     if (!permitted(req.user)) return res.json({count: 0, items: []});
-    const records = await Interview.find().select('candidateName interviewDate interviewTime technology companyName').sort({_id: 1}).lean();
+    const cacheKey = `${req.user._id}:${req.user.role}:${req.user.permissions?.googleSheetScope || 'today'}`;
+    const cached = notifCache.get(cacheKey);
+    if (cached && Date.now() - cached.at < NOTIF_CACHE_TTL_MS) return res.json(cached.payload);
+    const records = await Interview.find({deleted:{$ne:true}}).select('candidateName interviewDate interviewTime technology companyName').sort({_id: 1}).lean();
     let items = await refresh(req.user, 'database', records, 'all');
     let warning;
     const sheetEnabled = process.env.GOOGLE_SHEETS_ENABLED !== 'false';
@@ -53,7 +59,27 @@ router.get('/', async (req, res, next) => {
     }
     const support = await SupportNotice.find({staff:req.user._id, cancelled:false, readAt:null, dueAt:{$lte:new Date()}, 'details.start':{$gt:new Date()}}).sort({dueAt:-1}).limit(50).lean();
     items = [...support.map(item => ({_id:String(item._id),source:'support',kind:item.kind,...item.details,interviewDate:item.details.start,interviewTime:new Intl.DateTimeFormat('en-GB',{timeZone:'Asia/Kolkata',hour:'2-digit',minute:'2-digit',hour12:false}).format(item.details.start)})), ...items];
-    res.json({count: items.length, items: items.slice(0, 50), warning});
+    const payload = {count: items.length, items: items.slice(0, 50), warning};
+    if (notifCache.size >= 50) notifCache.delete(notifCache.keys().next().value);
+    notifCache.set(cacheKey, {at: Date.now(), payload});
+    res.json(payload);
+  } catch (error) {next(error)}
+});
+
+router.patch('/read-all', async (req, res, next) => {
+  try {
+    await Promise.all([
+      State.updateMany(
+        {user: req.user._id, source: {$in: ['database', 'google-sheet']}},
+        {$set: {unread: []}, $inc: {__v: 1}},
+      ),
+      SupportNotice.updateMany(
+        {staff: req.user._id, cancelled: false, readAt: null},
+        {$set: {readAt: new Date()}},
+      ),
+    ]);
+    notifCache.clear();
+    res.json({ok: true});
   } catch (error) {next(error)}
 });
 
@@ -66,10 +92,12 @@ router.patch('/read', async (req, res, next) => {
     if(source === 'support') {
       if(ids.some(id => !/^[a-f0-9]{24}$/i.test(id))) return res.status(400).json({message:'Invalid notification selection'});
       await SupportNotice.updateMany({_id:{$in:ids},staff:req.user._id},{$set:{readAt:new Date()}});
+      notifCache.clear();
       return res.json({ok:true});
     }
     // Only acknowledge displayed IDs, so arrivals during this request stay unread.
     await State.updateOne({user: req.user._id, source}, {$pull: {unread: {$in: ids}}, $inc: {__v: 1}});
+    notifCache.clear();
     res.json({ok: true});
   } catch (error) {next(error)}
 });
