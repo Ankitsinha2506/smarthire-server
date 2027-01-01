@@ -327,6 +327,8 @@ export async function syncInterviewsFromSheet() {
 
 export function startInterviewSheetSync() {
   if (process.env.GOOGLE_SHEETS_ENABLED === 'false') return;
+  const initialDelayMs = Math.max(0, Number(process.env.INTERVIEW_SYNC_DELAY_MS) || 30000);
+  const intervalMs = Math.max(30000, Number(process.env.INTERVIEW_SYNC_INTERVAL_MS) || 180000);
   async function run() {
     try {
       const result = await syncInterviewsFromSheet();
@@ -338,8 +340,9 @@ export function startInterviewSheetSync() {
     } catch (error) {
       console.error('Interview sheet sync failed:', error.message);
     } finally {
-      setTimeout(run, 60000).unref();
+      setTimeout(run, intervalMs).unref();
     }
   }
-  void run();
+  // Stagger initial run so both Sheet sync workers do not spike memory simultaneously at boot.
+  setTimeout(run, initialDelayMs).unref();
 }

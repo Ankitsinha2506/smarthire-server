@@ -82,19 +82,20 @@ app.use((err, req, res, next) => {
     .json({ message: err.message || "Server error" });
 });
 
+const PORT = process.env.PORT || 5000;
+app.listen(PORT, () => {
+  console.log(`🚀 API running on port ${PORT}`);
+});
+
 mongoose
   .connect(process.env.MONGO_URI)
   .then(() => {
     console.log(`✅ MongoDB Connected Successfully`);
     console.log(`📂 Database: ${mongoose.connection.name}`);
-
-    app.listen(process.env.PORT || 5000, () => {
-      startSupportNotificationWorker();
-      startWebPushWorker();
-      startQuestionSheetSync();
-      startInterviewSheetSync();
-      console.log(`🚀 API running on port ${process.env.PORT || 5000}`);
-    });
+    startSupportNotificationWorker();
+    startWebPushWorker();
+    startQuestionSheetSync();
+    startInterviewSheetSync();
   })
   .catch((e) => {
     console.error("❌ Database connection failed:", e.message);
