@@ -244,7 +244,7 @@ router.post('/import',allow('admin'),spreadsheet,async(req,res,next)=>{try{
 router.patch('/:id/placement',allow('user'),async(req,res,next)=>{try{
   const item=await Interview.findOne({_id:req.params.id,owner:req.user._id,deleted:{$ne:true},status:{$in:['Selected','Placed']}});
   if(!item)return res.status(404).json({message:'Only your selected interview can be marked as placed'});
-  item.status=req.body.placed===false?'Selected':'Placed';item.placedAt=req.body.placed===false?undefined:new Date();await item.save();invalidateAnalyticsCache();
+  item.status=req.body.placed===false?'Selected':'Placed';item.placedAt=req.body.placed===false?undefined:new Date();await item.save({validateModifiedOnly:true});invalidateAnalyticsCache();
   await AuditLog.create({user:req.user._id,action:'UPDATE',details:{interviewId:item._id,candidate:item.candidateName,status:item.status},ip:req.ip});res.json(item);
 }catch(e){next(e);}});
 
@@ -254,7 +254,7 @@ router.patch('/:id/staff-self',allow('staff'),permit('selfAssign'),async(req,res
   const staffId=String(req.user._id),assigned=item.assignedStaff.some(id=>String(id)===staffId);
   if(req.body.assigned===false&&assigned)item.assignedStaff=item.assignedStaff.filter(id=>String(id)!==staffId);
   if(req.body.assigned!==false&&!assigned)item.assignedStaff.push(req.user._id);
-  await item.save();
+  await item.save({validateModifiedOnly:true});
   invalidateAnalyticsCache();
   await AuditLog.create({user:req.user._id,action:'UPDATE',details:{interviewId:item._id,candidate:item.candidateName,fields:['assignedStaff'],staffSelfAssigned:req.body.assigned!==false},ip:req.ip});
   await syncSupportNotifications(item);
@@ -304,7 +304,7 @@ router.patch('/:id/support-request', allow('admin','staff'), async (req, res, ne
         item.assignedStaff.push(item.requestedStaff);
       }
     }
-    await item.save();
+    await item.save({ validateModifiedOnly: true });
     invalidateAnalyticsCache();
     await AuditLog.create({
       user: req.user._id,
